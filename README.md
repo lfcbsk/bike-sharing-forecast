@@ -57,6 +57,8 @@ The [EDA notebook](notebooks/EDA.ipynb) quantifies gaps, window loss, temporal d
 
 The same-hour previous-week baseline scores MAE 64.21 on 2,414 test windows with an observed hour exactly 168 hours earlier. The saved Bahdanau checkpoint scores MAE 43.17 on that same subset. The remaining 55 test windows lack at least one prior-week hour. Average attention weights from the original Bahdanau checkpoint are near uniform; this does not imply the context has no predictive value.
 
+A validation-tuned, direct multi-output Ridge baseline using the same 24 × 19 historical inputs scores test MAE 51.23, RMSE 75.13, and pooled R² 0.8788 on all 2,469 test windows. The saved Bahdanau model scores 42.73, 65.87, and 0.9069 on those same targets. Grouped error analysis shows LSTM MAE 75.98 during rush hours versus 31.54 at other hours, and mean underprediction of 20.10 rentals when actual demand exceeds the training 75th percentile (234). Run `.\bike-forecast\Scripts\python.exe scripts/analyze_errors.py` to reproduce the comparison and write `outputs/diagnostics/comparison.json` and `error_groups.csv`. The grouped values describe model errors, not independent observations or causal effects.
+
 To compare context and attention mechanisms with the same pipeline, run `.\bike-forecast\Scripts\python.exe scripts/run_ablation.py`. It trains `bahdanau`, `luong`, `none`, and `mean` with seeds 42, 43, and 44 in separate `outputs/ablation/` directories, then writes `runs.csv` and `summary.csv`. Use `--resume` to continue after an interrupted run. The `none` variant supplies zero context; `mean` supplies the fixed average of encoder states. Both return uniform placeholder weights for the plotting interface.
 
 ## Project layout

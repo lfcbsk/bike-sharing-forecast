@@ -1,0 +1,26 @@
+{
+  "baseline": "Ridge direct multi-output, flattened 24x19 historical inputs",
+  "selection": "minimum validation MSE on standardized targets; train-only fitting",
+  "candidate_val_mse": {
+    "0.1": 0.2504768669605255,
+    "1.0": 0.2503614127635956,
+    "10.0": 0.25109878182411194,
+    "100.0": 0.2623292803764343,
+    "1000.0": 0.33873817324638367
+  },
+  "selected_alpha": 1.0,
+  "train_count": 10404,
+  "validation_count": 2603,
+  "test_count": 2469,
+  "train_demand_q75": 234.0,
+  "ridge_test": {
+    "MAE": 51.253231048583984,
+    "RMSE": 75.11698150634766,
+    "R2": 0.8788732290267944
+  },
+  "saved_lstm_test": {
+    "MAE": 42.73286819458008,
+    "RMSE": 65.87171936035156,
+    "R2": 0.906854510307312
+  }
+}

@@ -161,7 +161,7 @@ def save_plots(
     plt.savefig(fig_dir / "loss_curve.png", dpi=150)
     plt.close()
 
-    # 2. Actual vs. Predicted Comparison at Step t+1 and Step t+5 (168 hours = 1 week on Test Set)
+    # 2. Actual vs. predicted values for the first 168 valid test origins.
     num_plot = min(168, len(y_true))
     fig, axes = plt.subplots(2, 1, figsize=(11, 6.5), sharex=True)
 
@@ -191,7 +191,7 @@ def save_plots(
     axes[1].set_title(
         f"Forecast Comparison on Test Set - Step t+{cfg.pred_len} ({cfg.pred_column})"
     )
-    axes[1].set_xlabel("Time Steps (Hours in Test Sample Window)")
+    axes[1].set_xlabel("Valid test forecast origin index")
     axes[1].set_ylabel(cfg.pred_column)
     axes[1].grid(True, linestyle="--", alpha=0.5)
     axes[1].legend()
