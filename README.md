@@ -1,343 +1,114 @@
-# Bike Sharing Multi-Step Forecasting — Encoder–Decoder (Sequence-to-Sequence) with Attention in PyTorch
+# Bike sharing demand forecast
 
-An end-to-end **PyTorch** implementation of a **Sequence-to-Sequence (Encoder–Decoder)** neural network integrated with an **Attention mechanism** (Bahdanau Additive Attention and Luong Multiplicative Attention) to forecast `pred_column` (default: `cnt`, total bike rentals) for the **next five consecutive time steps** ($H = 5$).
+This project predicts total bike rentals (`cnt`) for the next five hours from the preceding 24 hours in the UCI Bike Sharing hourly dataset. It uses an LSTM encoder, Bahdanau attention, and an autoregressive LSTM decoder. An optional general multiplicative score is available under `--attention luong`; its query uses the preceding decoder state, so this is not a canonical Luong decoder. The code can also read the daily CSV.
 
-The model is rigorously evaluated across both individual forecast horizons ($t+1 \dots t+5$) and pooled multi-step outputs using **$R^2$**, **NSE (Nash–Sutcliffe Efficiency)**, **MAE**, and **RMSE**.
+## Results
 
----
+The hourly data has 17,379 records. We split it chronologically into 70% training, 15% validation, and 15% test data. Windows with a missing hour are excluded. This leaves 10,404 training, 2,603 validation, and 2,469 test forecast origins. The table reports the saved run on the held-out test period; MAE and RMSE are in rentals per hour.
 
-## Table of Contents
+| Forecast hour | R² / NSE | MAE | RMSE |
+|---|---:|---:|---:|
+| 1 | 0.9408 | 34.10 | 52.64 |
+| 2 | 0.9152 | 40.77 | 62.90 |
+| 3 | 0.9052 | 43.38 | 66.37 |
+| 4 | 0.8947 | 45.97 | 69.96 |
+| 5 | 0.8781 | 49.45 | 75.30 |
+| Overall, pooled | **0.9069** | **42.73** | **65.87** |
 
-1. [Problem Statement](#1-problem-statement)
-2. [Repository Structure](#2-repository-structure)
-3. [End-to-End Pipeline Architecture (Mermaid Diagrams)](#3-end-to-end-pipeline-architecture-mermaid-diagrams)
-4. [Detailed Step-by-Step Pipeline Breakdown](#4-detailed-step-by-step-pipeline-breakdown)
-5. [Deep Dive into the Model Architecture](#5-deep-dive-into-the-model-architecture)
-6. [Evaluation Metrics for Sequence-to-Sequence Forecasting](#6-evaluation-metrics-for-sequence-to-sequence-forecasting)
-7. [Experimental Results on the Test Set](#7-experimental-results-on-the-test-set)
-8. [Installation & Usage](#8-installation--usage)
+This table describes the original single-seed Bahdanau checkpoint, which remains the main submitted model. The four-variant, three-seed ablation is reported below.
 
----
+Standard R² and NSE use the same formula here, so their values are identical. The full table, including squared Pearson correlation and macro averages, is in `outputs/metrics/test_metrics.csv`. These are results from one chronological split and one model seed.
 
-## 1. Problem Statement
+An attention ablation retrained each variant with seeds 42, 43, and 44 on the same 24-hour input and test split. Values are mean ± sample standard deviation across seeds, computed from [saved runs](outputs/ablation/summary.csv):
 
-Given historical multivariate observations from the **Capital Bikeshare Dataset** (`data/hour.csv`, 17,379 hourly records across 2011–2012), our objective is to:
-1. Build an **Encoder–Decoder (Sequence-to-Sequence)** network that encodes a lookback window of $L = 24$ historical time steps and forecasts the values of `pred_column` for the **next $H = 5$ consecutive time steps**, starting from the current time step.
-2. Incorporate an **Attention mechanism** between the Decoder and Encoder so the Decoder can dynamically attend to relevant historical hours (e.g., recent momentum vs. same-hour diurnal patterns from 24 hours ago) at each forecast step.
-3. Research, formulate, and apply **$R^2$**, **NSE**, **MAE**, and **RMSE** to multi-horizon Sequence-to-Sequence predictions.
+| Decoder context | Pooled MAE | Pooled RMSE | Pooled R² | Best validation MSE |
+|---|---:|---:|---:|---:|
+| Zero context (`none`) | 45.52 ± 2.68 | 70.60 ± 2.91 | 0.8929 ± 0.0087 | 0.2165 ± 0.0217 |
+| Fixed mean context (`mean`) | 43.48 ± 1.67 | 67.85 ± 2.53 | 0.9011 ± 0.0074 | 0.2100 ± 0.0275 |
+| Bahdanau | 43.99 ± 1.53 | 67.56 ± 1.82 | 0.9020 ± 0.0053 | 0.1885 ± 0.0113 |
+| General score (`luong`) | **41.74 ± 0.52** | **65.22 ± 0.31** | **0.9087 ± 0.0009** | **0.1841 ± 0.0090** |
 
----
+The general-score variant has the lowest mean MAE and the lowest mean best-validation MSE (0.1841, versus 0.1885 for Bahdanau, 0.2100 for fixed mean, and 0.2165 for zero context). Its test advantage is a trend across only three seeds, not a significance claim. Fixed mean improves mean test MAE relative to zero context, while Bahdanau does not clearly improve on fixed mean; this suggests that having context matters more than learning nonuniform Bahdanau weights for this 24-hour input. The ablation is exploratory because all variants have already been evaluated on the held-out test period. A future final configuration must be selected on validation data before inspecting a fresh test set.
 
-## 2. Repository Structure
+| Seed | Zero context MAE | Fixed mean MAE | Bahdanau MAE | General score MAE |
+|---:|---:|---:|---:|---:|
+| 42 | 42.73 | 42.27 | 42.73 | 41.98 |
+| 43 | 48.06 | 45.38 | 43.54 | 42.09 |
+| 44 | 45.77 | 42.78 | 45.69 | 41.13 |
 
-```text
-bike-sharing-forecast/
-├── data/
-│   ├── hour.csv                 # Hourly bike sharing dataset (17,379 records)
-│   ├── day.csv                  # Daily bike sharing dataset (731 records)
-│   └── Readme.txt               # Original dataset documentation
-├── src/
-│   ├── __init__.py              # Package initializer
-│   ├── config.py                # Step 0: Dataclass configuration & hyperparameters
-│   ├── data_processing.py       # Step 1: Cleaning, cyclical encoding, splitting, scaling, sliding windows
-│   ├── dataset.py               # Step 2: PyTorch Dataset & DataLoader wrappers
-│   ├── model.py                 # Step 3: Encoder, Bahdanau/Luong Attention, AttentionDecoder, Seq2Seq
-│   ├── metrics.py               # Step 4: R², R² (Pearson), NSE, MAE, RMSE for multi-step Seq2Seq
-│   ├── train.py                 # Step 5: Training loop, scheduled Teacher Forcing, Early Stopping
-│   └── evaluate.py              # Step 6: Autoregressive inference, inverse scaling, tables & plots
-├── outputs/
-│   ├── checkpoints/             # Saved best model weights (best_seq2seq_attention.pt)
-│   ├── figures/                 # Diagnostic plots (loss_curve.png, forecast_comparison.png, attention_heatmap.png)
-│   └── metrics/                 # Evaluation reports (test_metrics.csv, test_metrics.json)
-├── main.py                      # CLI entry point executing Step 1 through Step 6
-├── requirements.txt             # Python dependencies
-└── README.md                    # Comprehensive project documentation
+| Decoder context | MAE at t+1 | MAE at t+5 |
+|---|---:|---:|
+| Zero context | 35.14 ± 3.63 | 52.70 ± 1.67 |
+| Fixed mean context | 33.73 ± 0.77 | 50.38 ± 3.18 |
+| Bahdanau | 34.38 ± 1.93 | 50.64 ± 1.08 |
+| General score | 33.31 ± 1.32 | 47.33 ± 0.36 |
+
+The mean MAE gap between general score and zero context grows from 1.82 at t+1 to 5.38 at t+5, consistent with a context path reducing autoregressive error accumulation. This pattern alone does not prove the mechanism. Validation and test rankings can disagree: at seed 42, zero context had worse best-validation MSE than Bahdanau seed 43 (0.2210 versus 0.1945), yet lower test MAE (42.73 versus 43.54). Across the 12 runs, best epochs were 4–10 while the 35-epoch teacher-forcing schedule was still at roughly 0.37–0.46.
+
+Re-running Bahdanau with seed 42 gave MAE 42.7295, compared with 42.7329 in the previously saved checkpoint (difference 0.0034). The runs are close but not bitwise identical; the earlier environment and deterministic-algorithm settings were not recorded in enough detail to assign a single cause.
+
+## Data and model
+
+The input contains historical `cnt`, calendar fields, observed weather fields, and sine/cosine encodings of hour, month, and weekday. The baseline drops historical `casual` and `registered` as redundant components of `cnt`; their past values would not inherently cause leakage. The date and row identifier are also excluded from model inputs. Scalers are fitted on training rows only. Validation and test windows may use preceding rows as historical context, but their target labels stay in their own splits. Windows crossing an unrecorded hour are excluded.
+
+The encoder has two LSTM layers with 64 hidden units. Attention weights the 24 encoder states at each decoder step. The decoder begins with the last observed `cnt`; during validation and testing it feeds its own predictions into later steps. Training uses five-step MSE, AdamW, teacher forcing, gradient clipping, a learning-rate scheduler, and early stopping based on autoregressive validation loss.
+
+The [EDA notebook](notebooks/EDA.ipynb) quantifies gaps, window loss, temporal dependence, feature associations, and split shift. The [compact EDA summary](report/EDA.md) can be regenerated with `python eda.py`. The [assignment report](report/Task%202%20Multi%20Step%20Bike%20Sharing%20Forecasting%20Report.md) gives more detail on the method and limitations.
+
+The same-hour previous-week baseline scores MAE 64.21 on 2,414 test windows with an observed hour exactly 168 hours earlier. The saved Bahdanau checkpoint scores MAE 43.17 on that same subset. The remaining 55 test windows lack at least one prior-week hour. Average attention weights from the original Bahdanau checkpoint are near uniform; this does not imply the context has no predictive value.
+
+A validation-tuned, direct multi-output Ridge baseline using the same 24 × 19 historical inputs scores test MAE 51.23, RMSE 75.13, and pooled R² 0.8788 on all 2,469 test windows. The saved Bahdanau model scores 42.73, 65.87, and 0.9069 on those same targets. Grouped error analysis shows LSTM MAE 75.98 during rush hours versus 31.54 at other hours, and mean underprediction of 20.10 rentals when actual demand exceeds the training 75th percentile (234). Run `.\bike-forecast\Scripts\python.exe scripts/analyze_errors.py` to reproduce the comparison and write `outputs/diagnostics/comparison.json` and `error_groups.csv`. The grouped values describe model errors, not independent observations or causal effects.
+
+To compare context and attention mechanisms with the same pipeline, run `.\bike-forecast\Scripts\python.exe scripts/run_ablation.py`. It trains `bahdanau`, `luong`, `none`, and `mean` with seeds 42, 43, and 44 in separate `outputs/ablation/` directories, then writes `runs.csv` and `summary.csv`. Use `--resume` to continue after an interrupted run. The `none` variant supplies zero context; `mean` supplies the fixed average of encoder states. Both return uniform placeholder weights for the plotting interface.
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| `data/` | Original UCI CSV files and dataset description. |
+| `src/` | Data preparation, model, training, evaluation, and artifact code. |
+| `main.py` | Command-line entry point for a training and evaluation run. |
+| `notebooks/EDA.ipynb` | Interactive exploratory analysis. |
+| `eda.py` | Rebuilds the short EDA summary and overview figure. |
+| `report/` | Assignment report and scripts that generate report assets. |
+| `tests/` | Pipeline regression checks. |
+| `outputs/` | Saved checkpoints, metrics, and figures from example runs. |
+
+## Environment and run
+
+Use Python 3.13 and run commands from the repository root. On Windows, create the project environment and install its dependencies with `uv`:
+
+```powershell
+uv venv bike-forecast --python 3.13 --seed
+uv pip install --python .\bike-forecast\Scripts\python.exe -r requirements-dev.txt
+.\bike-forecast\Scripts\python.exe -m ipykernel install --user --name bike-forecast --display-name "Python (bike-forecast)"
 ```
 
----
+If Python 3.13 and `pip` are already installed, `py -3.13 -m venv bike-forecast` and `.\bike-forecast\Scripts\python.exe -m pip install -r requirements-dev.txt` work too. The project's VS Code settings select this interpreter. In the EDA notebook, select **Python (bike-forecast)** as its kernel. `requirements.txt` contains runtime and notebook dependencies; `requirements-dev.txt` adds `nbformat` for the notebook generator.
 
-## 3. End-to-End Pipeline Architecture (Mermaid Diagrams)
+Run the analysis, model, and checks with the environment's Python:
 
-### 3.1 Overall Workflow Diagram
-
-```mermaid
-flowchart TD
-    subgraph Step1["Step 1: Data Processing (src/data_processing.py)"]
-        A["Raw CSV Data<br/>(data/hour.csv - 17,379 rows)"] --> B["Chronological Sorting<br/>(dteday, hr)"]
-        B --> C["Cyclical Feature Engineering<br/>sin/cos of hr (24), mnth (12), weekday (7)"]
-        C --> D["Leakage Prevention<br/>Drop instant, dteday, casual, registered"]
-        D --> E["Chronological Split<br/>Train (70%) | Val (15%) | Test (15%)"]
-        E --> E2["Strictly Causal Imputation per Split<br/>(ffill + Train Mean fallback, NO bfill)"]
-        E2 --> F["StandardScaler Normalization<br/>(Fit ONLY on Train Set)"]
-        F --> G["Sliding Window Construction<br/>X: (N, 24, 19), y_init: (N, 1), Y: (N, 5)"]
-    end
-
-    subgraph Step2["Step 2: Data Loading (src/dataset.py)"]
-        G --> H["BikeSeq2SeqDataset & DataLoaders<br/>Mini-batches of size B = 128"]
-    end
-
-    subgraph Step3_5["Steps 3 & 5: Seq2Seq + Attention & Training (src/model.py, src/train.py)"]
-        H --> I["2-Layer LSTM Encoder<br/>Encodes 24 historical steps"]
-        I --> J["Bahdanau / Luong Attention<br/>Computes dynamic context vector c_s"]
-        J --> K["2-Layer LSTM AttentionDecoder<br/>Autoregressively predicts 5 steps"]
-        K --> L["Optimization & Regularization<br/>MSELoss, AdamW, Scheduled Teacher Forcing,<br/>Grad Clipping, ReduceLROnPlateau, Early Stopping"]
-    end
-
-    subgraph Step4_6["Steps 4 & 6: Evaluation & Visualization (src/metrics.py, src/evaluate.py)"]
-        L --> M["Restore Best Checkpoint<br/>Autoregressive Inference on Test Set (TF = 0)"]
-        M --> N["Inverse Transform to Original Scale<br/>(target_scaler.inverse_transform)"]
-        N --> O["Multi-Horizon Metrics Calculation<br/>R², R²_Pearson, NSE, MAE, RMSE<br/>(Per-Step t+1..t+5, Macro-Avg, Overall)"]
-        O --> P["Export Reports & Diagnostic Plots<br/>outputs/metrics/* & outputs/figures/*"]
-    end
+```powershell
+.\bike-forecast\Scripts\python.exe eda.py
+.\bike-forecast\Scripts\python.exe main.py
+.\bike-forecast\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-### 3.2 Sliding Window Construction Diagram
+The source for `notebooks/EDA.ipynb` is `report/build_eda_notebook.py`. To rebuild it after editing that script, run `.\bike-forecast\Scripts\python.exe report/build_eda_notebook.py`; this replaces the notebook file, including saved cell outputs. Open the rebuilt notebook with the `Python (bike-forecast)` kernel before running it.
 
-```mermaid
-flowchart LR
-    subgraph InputWindow["Encoder Historical Window (input_len = 24 hours)"]
-        direction LR
-        x1["t - 23<br/>(19 features)"] --> x2["t - 22<br/>(19 features)"] --> xdots["..."] --> x24["t<br/>(19 features)"]
-    end
+If VS Code remains stuck while connecting to the kernel, run `.\bike-forecast\Scripts\python.exe -m jupyterlab` from the repository root and open the local URL printed in the terminal. The server uses the same `bike-forecast` environment and can also be selected in VS Code through **Select Kernel → Existing Jupyter Server**.
 
-    subgraph InitToken["Decoder SOS Token"]
-        y0["y_init = cnt(t)<br/>(Last observed target)"]
-    end
+For example, to try the daily file or a different attention mechanism:
 
-    subgraph TargetWindow["Decoder Target Horizon (pred_len = 5 consecutive steps)"]
-        direction LR
-        y1["Step 1<br/>cnt(t + 1)"] --> y2["Step 2<br/>cnt(t + 2)"] --> y3["Step 3<br/>cnt(t + 3)"] --> y4["Step 4<br/>cnt(t + 4)"] --> y5["Step 5<br/>cnt(t + 5)"]
-    end
-
-    x24 -. "Extract target at end of window" .-> y0
-    InputWindow ==>|"Encoder States H_enc"| TargetWindow
-    y0 ==>|"Autoregressive Seed"| y1
+```powershell
+.\bike-forecast\Scripts\python.exe main.py --data-path data/day.csv --input-len 14 --output-dir outputs/day-new
+.\bike-forecast\Scripts\python.exe main.py --attention luong --output-dir outputs/luong
 ```
 
-> [!NOTE]
-> **Time Indexing Equivalence**: Whether one defines the current time step $t$ as the last observed step in the Encoder (forecasting $t+1, \dots, t+5$ from history $t-23 \dots t$) or as the first forecasted step in the Decoder (forecasting $t, \dots, t+4$ from history $t-24 \dots t-1$), the sliding window array slices `X = features[i : i + 24]` and `Y = target[i + 24 : i + 29]` are identical and strictly causal with zero future look-ahead.
+`main.py --help` lists the other settings. A successful run saves model weights and accompanying JSON metadata under `outputs/checkpoints/`, metrics under `outputs/metrics/`, and diagnostic plots under `outputs/figures/`. The metadata records the feature order, scaler values, model settings, and hashes of the data and checkpoint. Use a separate output directory for each experiment to keep results paired with their checkpoint.
 
----
+## Limits
 
-## 4. Detailed Step-by-Step Pipeline Breakdown
+The test period is later than training and has a different average rental count. The reported scores do not show how the model would perform on a new city or year. The ablation uses three seeds and one 24-hour input length; a larger seed set and 168-hour input comparison have not been run. The decoder also does not receive known calendar features for the forecast hours. Overlapping forecast windows mean individual errors are not independent observations for significance tests. Rolling-origin validation across multiple cutoffs has not yet been run. The older `outputs/day/` run has poor saved accuracy (R² 0.1668, MAE 1,497.48 rentals/day) and no checkpoint metadata, so it is not treated as a reproducible result of the current pipeline.
 
-### Step 1: Data Preprocessing & Feature Engineering (`src/data_processing.py`)
-1. **Chronological Ordering**: Records are sorted by `(dteday, hr)` to guarantee a continuous hourly timeline.
-2. **Cyclical Temporal Encoding**: Raw integer time columns (`hr` $\in [0, 23]$, `mnth` $\in [1, 12]$, `weekday` $\in [0, 6]$) have artificial discontinuities (e.g., hour 23 is adjacent to hour 0). We project them onto the unit circle:
-   $$\text{hr\_sin} = \sin\left(\frac{2\pi \cdot \text{hr}}{24}\right), \qquad \text{hr\_cos} = \cos\left(\frac{2\pi \cdot \text{hr}}{24}\right)$$
-   (and analogously for `mnth` with period 12 and `weekday` with period 7).
-3. **Preventing Data Leakage**: In the Bike Sharing dataset, `cnt = casual + registered` at every timestamp. When forecasting `pred_column = "cnt"`, both `casual` and `registered` are dropped from the feature matrix alongside metadata columns (`instant`, `dteday`). The historical value of `cnt` itself is retained as the 19th feature (autoregressive signal).
-4. **Chronological Splitting with Boundary Context**:
-   - **Train Set**: First 70% of timestamps ($12,137$ sliding windows).
-   - **Validation Set**: Next 15% of timestamps ($2,603$ sliding windows).
-   - **Test Set**: Final 15% of timestamps ($2,603$ sliding windows).
-   - *Boundary Context Padding*: Validation and Test splits prepend the immediately preceding `input_len = 24` rows as Encoder context so the very first target prediction of the split begins exactly at the split boundary without leaking any target labels.
-5. **Leak-Free Standardization**: Two `StandardScaler` instances (`feature_scaler` for all 19 input features, `target_scaler` for `pred_column`) are fitted **exclusively on the Training split** and applied to Train, Validation, and Test splits.
-
-### Step 2: PyTorch Dataset & DataLoaders (`src/dataset.py`)
-- `BikeSeq2SeqDataset` wraps the 3-tuple `(X, y_init, Y)` as `torch.float32` tensors:
-  - `x_enc`: shape `(24, 19)`
-  - `y_init`: shape `(1,)`
-  - `y_dec`: shape `(5,)`
-- `build_dataloaders` constructs batched iterators (`batch_size = 128`, shuffling enabled only for `train_loader`).
-
-### Step 3: Encoder–Decoder with Attention (`src/model.py`)
-- Implements `Encoder`, `BahdanauAttention`, `LuongAttention`, `AttentionDecoder`, and the top-level wrapper `Seq2SeqAttentionForecaster` (detailed in [Section 5](#5-deep-dive-into-the-model-architecture)).
-
-### Step 4: Multi-Horizon Seq2Seq Evaluation Metrics (`src/metrics.py`)
-- Implements `calc_r2`, `calc_r2_pearson`, `calc_nse`, `calc_mae`, `calc_rmse`, and `evaluate_seq2seq_predictions` across individual forecast steps ($t+1 \dots t+5$), Macro-Average, and Overall pooled predictions (detailed in [Section 6](#6-evaluation-metrics-for-sequence-to-sequence-forecasting)).
-
-### Step 5: Model Training & Regularization (`src/train.py`)
-- **Loss Function**: Mean Squared Error (`nn.MSELoss()`) across the 5 forecasted time steps.
-- **Optimizer**: `AdamW` (`lr = 1e-3`, `weight_decay = 1e-5`).
-- **Scheduled Teacher Forcing**: Starts at `teacher_forcing_ratio = 0.50` in Epoch 1 and decays linearly to `0.0` so the Decoder learns to recover from its own autoregressive predictions during inference.
-- **Gradient Clipping**: Clips global parameter gradient norm at `1.0` (`nn.utils.clip_grad_norm_`) to prevent exploding gradients in stacked LSTMs.
-- **LR Scheduling & Early Stopping**: `ReduceLROnPlateau` halves the learning rate after 3 non-improving validation epochs, and Early Stopping halts training after `patience = 8` epochs, automatically restoring the best checkpoint from `outputs/checkpoints/best_seq2seq_attention.pt`.
-
-### Step 6: Inference, Inverse Scaling & Visualization (`src/evaluate.py`)
-- Runs strictly autoregressive inference (`teacher_forcing_ratio = 0.0`) on the Test set.
-- Applies `target_scaler.inverse_transform` and clips predictions at $0$ (bike counts are non-negative).
-- Exports `outputs/metrics/test_metrics.csv` and `outputs/metrics/test_metrics.json`, and saves three high-resolution diagnostic plots to `outputs/figures/`.
-
----
-
-## 5. Deep Dive into the Model Architecture
-
-### 5.1 Architectural Diagram (Encoder–Attention–Decoder Unrolling)
-
-```mermaid
-flowchart TB
-    subgraph Enc["1. Multi-Layer LSTM Encoder"]
-        direction LR
-        E1["x_(t-23)<br/>(B, 19)"] --> H1["LSTM<br/>h_1"]
-        H1 --> H2["LSTM<br/>h_2"]
-        H2 --> Hdots["..."]
-        Hdots --> H24["LSTM<br/>h_24"]
-    end
-
-    subgraph Attn["2. Attention Mechanism (at Decoding Step s in 1..5)"]
-        direction TB
-        Bank["Encoder Outputs Bank<br/>H_enc = [h_1, h_2, ..., h_24]<br/>Shape: (B, 24, 64)"]
-        Query["Previous Decoder Top Hidden State<br/>s_(s-1), Shape: (B, 64)"]
-        Score["Alignment Scores e_(s, i)<br/>Bahdanau: v^T tanh(W_s s_(s-1) + W_h h_i)<br/>Luong: s_(s-1)^T W_a h_i"]
-        Weights["Softmax Attention Weights<br/>alpha_s = softmax(e_s), Shape: (B, 24)"]
-        Context["Context Vector c_s = sum_i alpha_(s,i) h_i<br/>Shape: (B, 64)"]
-
-        Bank --> Score
-        Query --> Score
-        Score --> Weights
-        Weights --> Context
-        Bank --> Context
-    end
-
-    subgraph Dec["3. Autoregressive LSTM Decoder (Step s)"]
-        direction TB
-        PrevY["Previous Target Input y_(s-1)<br/>Shape: (B, 1)<br/>(y_0 = y_init; y_(s-1) = y_hat_(s-1) or GT)"]
-        CatIn["Concatenate [y_(s-1), c_s]<br/>Shape: (B, 1, 65)"]
-        DLSTM["2-Layer Decoder LSTM<br/>Outputs d_s (B, 64) & updates (s_s, cell_s)"]
-        Readout["Readout MLP Head<br/>Linear([d_s, c_s, y_(s-1)]) -> ReLU -> Linear(64, 1)"]
-        Pred["Forecasted Value y_hat_s<br/>Shape: (B, 1)"]
-
-        PrevY --> CatIn
-        Context --> CatIn
-        CatIn --> DLSTM
-        DLSTM --> Readout
-        Context --> Readout
-        PrevY --> Readout
-        Readout --> Pred
-    end
-
-    H1 & H2 & H24 --> Bank
-    H24 ==>|"Initialize (s_0, cell_0)"| DLSTM
-    Pred -.->|"Autoregressive feedback for step s+1"| PrevY
-```
-
-### 5.2 Mathematical Formulation of Each Component
-
-#### A. Multi-Layer LSTM Encoder (`Encoder`)
-Given an input mini-batch $X \in \mathbb{R}^{B \times L \times F}$ ($L = 24$ steps, $F = 19$ features), a 2-layer stacked LSTM with hidden dimension $D = 64$ and inter-layer dropout $p = 0.2$ computes:
-$$H^{\text{enc}}, \ (h_L^{\text{enc}}, c_L^{\text{enc}}) = \text{LSTM}_{\text{enc}}(X)$$
-- $H^{\text{enc}} = (h_1, h_2, \dots, h_L) \in \mathbb{R}^{B \times L \times D}$ stores the top-layer contextual representation at every historical hour $i \in \{1, \dots, L\}$.
-- $(h_L^{\text{enc}}, c_L^{\text{enc}}) \in (\mathbb{R}^{2 \times B \times D})^2$ are the final hidden and cell states across both layers, used to initialize the Decoder's recurrent state $(s_0, c_0^{\text{dec}}) = (h_L^{\text{enc}}, c_L^{\text{enc}})$.
-
-#### B. Attention Mechanisms (`BahdanauAttention` & `LuongAttention`)
-Standard Encoder–Decoder models compress the entire 24-hour history into a single fixed-size vector $h_L^{\text{enc}}$, creating an information bottleneck. By incorporating Attention, at each decoding step $s \in \{1, \dots, 5\}$, the Decoder inspects its current top-layer hidden state $s_{s-1} \in \mathbb{R}^{B \times D}$ and queries all $L = 24$ Encoder states $h_i \in \mathbb{R}^{B \times D}$:
-
-1. **Bahdanau (Additive) Attention** *(Default)*:
-   $$e_{s, i} = v^\top \tanh\left(W_s s_{s-1} + W_h h_i\right)$$
-   where $W_s, W_h \in \mathbb{R}^{D \times D}$ and $v \in \mathbb{R}^{D \times 1}$ are learnable projection matrices.
-2. **Luong (Multiplicative / General) Attention** *(Configurable via `--attention luong`)*:
-   $$e_{s, i} = s_{s-1}^\top W_a h_i$$
-   where $W_a \in \mathbb{R}^{D \times D}$.
-
-The alignment scores $e_s = (e_{s, 1}, \dots, e_{s, L}) \in \mathbb{R}^{B \times L}$ are normalized via Softmax to form a probability distribution over historical steps, producing the dynamic context vector $c_s \in \mathbb{R}^{B \times D}$:
-$$\alpha_{s, i} = \frac{\exp(e_{s, i})}{\sum_{k=1}^{L} \exp(e_{s, k})}, \qquad c_s = \sum_{i=1}^{L} \alpha_{s, i} h_i$$
-
-#### C. Autoregressive Attention Decoder (`AttentionDecoder`)
-At decoding step $s \in \{1, \dots, 5\}$:
-1. **Input Fusion**: The scalar input $y_{s-1} \in \mathbb{R}^{B \times 1}$ (initialized at $s=1$ with $y_0 = y_{\text{init}}$, the last observed target value at the end of the Encoder window) is concatenated with the attention context vector $c_s \in \mathbb{R}^{B \times D}$:
-   $$u_s = [y_{s-1} \ ; \ c_s] \in \mathbb{R}^{B \times 1 \times (1 + D)}$$
-2. **Recurrent State Update**:
-   $$d_s, \ (s_s, c_s^{\text{dec}}) = \text{LSTM}_{\text{dec}}\left(u_s, \ (s_{s-1}, c_{s-1}^{\text{dec}})\right)$$
-   where $d_s \in \mathbb{R}^{B \times D}$.
-3. **Skip-Connected Readout Head**: Combining the Decoder output $d_s$, the Attention context vector $c_s$, and a direct residual connection from $y_{s-1}$ stabilizes local trend extrapolation:
-   $$\hat{y}_s = W_2 \ \text{ReLU}\left(W_1 [d_s \ ; \ c_s \ ; \ y_{s-1}] + b_1\right) + b_2 \in \mathbb{R}^{B \times 1}$$
-4. **Teacher Forcing vs. Autoregressive Rollout**:
-   - During **training**, with probability $p_{\text{TF}}$ (decayed from $0.5 \to 0.0$), the next step uses ground truth $y_s^{\text{true}}$; with probability $1 - p_{\text{TF}}$, it uses the model's own prediction $\hat{y}_s$.
-   - During **validation and test inference**, $p_{\text{TF}} = 0.0$ (100% autoregressive).
-
----
-
-## 6. Evaluation Metrics for Sequence-to-Sequence Forecasting
-
-### 6.1 Mathematical Definitions
-
-Let $Y \in \mathbb{R}^{N \times H}$ and $\hat{Y} \in \mathbb{R}^{N \times H}$ denote the inverse-transformed ground-truth and predicted matrices across $N$ test sequences and $H = 5$ forecast horizons. For any vector slice of $n$ observations $(y_1, \dots, y_n)$ and predictions $(\hat{y}_1, \dots, \hat{y}_n)$ with sample means $\bar{y} = \frac{1}{n}\sum_{i=1}^n y_i$ and $\bar{\hat{y}} = \frac{1}{n}\sum_{i=1}^n \hat{y}_i$:
-
-1. **MAE (Mean Absolute Error)**:
-   $$\text{MAE} = \frac{1}{n} \sum_{i=1}^{n} \left|y_i - \hat{y}_i\right|$$
-   *Interpretation*: Measures the average magnitude of forecast errors in original physical units (bikes/hour), weighting all errors linearly.
-
-2. **RMSE (Root Mean Squared Error)**:
-   $$\text{RMSE} = \sqrt{\frac{1}{n} \sum_{i=1}^{n} \left(y_i - \hat{y}_i\right)^2}$$
-   *Interpretation*: Also in physical units (bikes/hour), but squares residuals before averaging, heavily penalizing large peak-hour errors (rush-hour spikes). Always satisfies $\text{RMSE} \ge \text{MAE}$.
-
-3. **NSE (Nash–Sutcliffe Model Efficiency Coefficient)**:
-   $$\text{NSE} = 1 - \frac{\sum_{i=1}^{n} \left(y_i - \hat{y}_i\right)^2}{\sum_{i=1}^{n} \left(y_i - \bar{y}\right)^2} \in (-\infty, 1]$$
-   *Interpretation*: Compares the residual variance of the model against the variance of the observed data around its mean $\bar{y}$:
-   - $\text{NSE} = 1$: Perfect model ($\hat{y}_i = y_i$ for all $i$).
-   - $\text{NSE} = 0$: Model predictions are only as accurate as predicting the constant mean $\bar{y}$.
-   - $\text{NSE} < 0$: The mean of observed data is a better predictor than the model.
-
-4. **$R^2$ (Coefficient of Determination vs. Squared Pearson Correlation $R^2_{\text{Pearson}}$)**:
-   - **Standard Regression Definition ($R^2$)**:
-     $$R^2 = 1 - \frac{SS_{\text{res}}}{SS_{\text{tot}}} = 1 - \frac{\sum_{i=1}^{n} \left(y_i - \hat{y}_i\right)^2}{\sum_{i=1}^{n} \left(y_i - \bar{y}\right)^2}$$
-     Notice that under standard regression definitions (such as `sklearn.metrics.r2_score`), **$R^2$ is mathematically identical to $\text{NSE}$**.
-   - **Squared Pearson Correlation Definition ($R^2_{\text{Pearson}}$)**:
-     In time-series and hydrological literature where **$R^2$ and $\text{NSE}$ are required side-by-side**, $R^2$ is frequently computed as the squared Pearson linear correlation coefficient $r^2$:
-     $$R^2_{\text{Pearson}} = \left(\frac{\sum_{i=1}^{n} (y_i - \bar{y})(\hat{y}_i - \bar{\hat{y}})}{\sqrt{\sum_{i=1}^{n} (y_i - \bar{y})^2} \sqrt{\sum_{i=1}^{n} (\hat{y}_i - \bar{\hat{y}})^2}}\right)^2 \in [0, 1]$$
-     *Key Distinction*: $R^2_{\text{Pearson}}$ measures **linear collinearity / phase alignment** and is insensitive to systematic additive bias ($\hat{y} = y + c$) or multiplicative scale errors ($\hat{y} = a \cdot y$). Conversely, **NSE** measures exact adherence to the $1:1$ identity line ($\hat{y} = y$) and penalizes both phase errors and bias. Both formulations are implemented and reported in `src/metrics.py`.
-
-### 6.2 How Metrics Are Applied to Multi-Step Sequence-to-Sequence Models
-
-Because a Seq2Seq model outputs a **sequence** of $H = 5$ consecutive predictions $\hat{\mathbf{y}}_i = (\hat{y}_{i, 1}, \dots, \hat{y}_{i, 5})$ for each test sample $i \in \{1, \dots, N\}$, evaluation is performed at three levels in `src/metrics.py`:
-
-| Evaluation Level | Mathematical Slice | Purpose in Seq2Seq Forecasting |
-| :--- | :--- | :--- |
-| **1. Per-Horizon (Step-wise)** | Slice column $h \in \{1, \dots, 5\}$: $Y_{:, h}$ vs. $\hat{Y}_{:, h}$ ($N$ points per horizon) | Quantifies how forecast accuracy degrades as autoregressive errors accumulate from $t+1$ to $t+5$. |
-| **2. Macro-Average** | $\frac{1}{H} \sum_{h=1}^{H} \text{Metric}\left(Y_{:, h}, \hat{Y}_{:, h}\right)$ | Gives equal weight to each of the 5 forecast horizons. |
-| **3. Overall (Pooled)** | Flatten matrices into vectors of length $N \times H$: $\text{vec}(Y)$ vs. $\text{vec}(\hat{Y})$ | Summarizes global multi-step performance across all $2,603 \times 5 = 13,015$ test predictions. |
-
----
-
-## 7. Experimental Results on the Test Set
-
-Trained on `data/hour.csv` (`input_len = 24`, `pred_len = 5`, `hidden_size = 64`, `num_layers = 2`, Bahdanau Attention, `138,497` parameters), evaluated on the chronological Test split ($2,603$ windows $\times \ 5$ steps):
-
-| Forecast Horizon | $R^2$ | $R^2_{\text{Pearson}}$ | NSE | MAE (bikes) | RMSE (bikes) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Step $t+1$** | 0.9490 | 0.9512 | 0.9490 | 30.8869 | 48.5826 |
-| **Step $t+2$** | 0.9194 | 0.9211 | 0.9194 | 39.0088 | 60.9606 |
-| **Step $t+3$** | 0.9002 | 0.9029 | 0.9002 | 44.0951 | 67.7120 |
-| **Step $t+4$** | 0.8831 | 0.8884 | 0.8831 | 48.8522 | 73.2261 |
-| **Step $t+5$** | 0.8643 | 0.8719 | 0.8643 | 53.3495 | 78.8891 |
-| **Macro Average (5 steps)** | **0.9032** | **0.9071** | **0.9032** | **43.2385** | **65.8741** |
-| **Overall (All 5 steps pooled)** | **0.9033** | **0.9057** | **0.9033** | **43.2385** | **66.7037** |
-
-### Generated Artifacts
-- **Metrics Reports**: `outputs/metrics/test_metrics.csv` and `outputs/metrics/test_metrics.json`
-- **Model Checkpoint**: `outputs/checkpoints/best_seq2seq_attention.pt`
-- **Visualizations**:
-  - `outputs/figures/loss_curve.png` — Training and Validation MSE loss progression across epochs.
-  - `outputs/figures/forecast_comparison.png` — Ground truth vs. forecasted bike rental counts at horizons $t+1$ and $t+5$.
-  - `outputs/figures/attention_heatmap.png` — Average Bahdanau Attention weights across the 24 historical Encoder steps for each of the 5 Decoder steps.
-
----
-
-## 8. Installation & Usage
-
-### 8.1 Install Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 8.2 Run the Full Pipeline
-
-```bash
-# Run with default configuration (data/hour.csv, pred_column='cnt', input_len=24, pred_len=5, Bahdanau Attention)
-python main.py
-
-# Customize hyperparameters via CLI arguments
-python main.py \
-    --data-path data/hour.csv \
-    --pred-column cnt \
-    --input-len 24 \
-    --pred-len 5 \
-    --hidden-size 64 \
-    --num-layers 2 \
-    --attention bahdanau \
-    --epochs 35 \
-    --batch-size 128 \
-    --lr 0.001
-```
+Data source: [UCI Bike Sharing dataset](https://archive.ics.uci.edu/dataset/275/bike+sharing+dataset). The original data description is in `data/Readme.txt`.
